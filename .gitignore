@@ -1,6 +1,9 @@
 .venv/
+*.pyi
+*_pb2
 venv/
 env/
+
 
 .ruff_cache/
 .mypy_cache/
