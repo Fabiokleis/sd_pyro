@@ -1,7 +1,10 @@
-.PHONY: install ns node run test lint format typecheck check
+.PHONY: install proto ns node run test lint format typecheck check
 
 install:
 	uv sync
+
+proto:
+	./generate_proto.sh
 
 ns:
 	uv run python -m Pyro5.nameserver --host localhost --port 9090

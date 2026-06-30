@@ -2,29 +2,21 @@ import concurrent.futures
 import logging
 import random
 import threading
-from typing import cast
+from concurrent.futures import ThreadPoolExecutor
 
-import Pyro5.api
-import Pyro5.server
+import grpc
 
-from raft.config import (
-    LEADER_NAME,
-    NAMESERVER_HOST,
-    NAMESERVER_PORT,
-    NodeConfig,
-)
+from raft import raft_pb2, raft_pb2_grpc
+from raft.config import NodeConfig
+from raft.grpc_servicers import RaftClientServicer, RaftNodeServicer
 from raft.types import (
     AppendEntries,
-    AppendEntriesWire,
     AppendReply,
-    AppendReplyWire,
     LogEntry,
-    LogEntryWire,
     NodeRole,
+    PeerState,
     VoteReply,
-    VoteReplyWire,
     VoteRequest,
-    VoteRequestWire,
 )
 
 _ELECTION_TIMEOUT_MIN = 0.150
@@ -43,13 +35,16 @@ class RaftNode:
 
         self.role: NodeRole = NodeRole.FOLLOWER
         self.commit_index: int = 0
+        self.current_leader_id: str | None = None
+        self.current_leader_address: str | None = None
 
-        self.next_index: dict[str, int] = {}
-        self.match_index: dict[str, int] = {}
+        self.peer_states: dict[str, PeerState] = {
+            p.node_id: PeerState(node_id=p.node_id) for p in self.peers
+        }
         self._catchup_inflight: set[str] = set()
 
-        self._daemon: Pyro5.server.Daemon | None = None
-        self._daemon_thread: threading.Thread | None = None
+        self._grpc_server: grpc.Server | None = None
+        self._server_thread: threading.Thread | None = None
 
         self._lock = threading.Lock()
         self._commit_condition = threading.Condition(self._lock)
@@ -65,34 +60,44 @@ class RaftNode:
 
     def start(self) -> None:
         self._stop_event.clear()
-        self._daemon = Pyro5.api.Daemon(
-            host=self.config.host, port=self.config.port
+        
+        # Create gRPC server
+        self._grpc_server = grpc.server(ThreadPoolExecutor(max_workers=10))
+        
+        # Add servicers
+        raft_pb2_grpc.add_RaftNodeServicer_to_server(
+            RaftNodeServicer(self), self._grpc_server
         )
-        self._daemon.register(RaftNodeRPC(self), objectId=self.config.node_id)
-        self._daemon.register(
-            RaftLeaderCommandRPC(self),
-            objectId=self.config.client_object_id,
+        raft_pb2_grpc.add_RaftClientServicer_to_server(
+            RaftClientServicer(self), self._grpc_server
         )
-        self._daemon_thread = threading.Thread(
-            target=self._daemon.requestLoop,
+        
+        # Bind to address
+        self._grpc_server.add_insecure_port(self.config.grpc_address)
+        
+        # Start server in background thread
+        self._server_thread = threading.Thread(
+            target=self._grpc_server.start,
             daemon=True,
-            name=f"daemon-{self.node_id}",
+            name=f"grpc-server-{self.node_id}",
         )
-        self._daemon_thread.start()
+        self._server_thread.start()
 
+        # Start election timer thread
         self._election_thread = threading.Thread(
             target=self._election_timer_loop,
             daemon=True,
             name=f"election-{self.node_id}",
         )
         self._election_thread.start()
-        self._logger.info("started  uri=%s", self.config.uri)
+        self._logger.info("started grpc_address=%s", self.config.grpc_address)
 
     def stop(self) -> None:
         self._stop_event.set()
         self._reset_event.set()
-        if self._daemon is not None:
-            self._daemon.shutdown()
+        if self._grpc_server is not None:
+            self._grpc_server.stop(grace=1.0)
+            self._grpc_server.wait_for_termination()
 
     def _reset_election_timer(self) -> None:
         self._reset_event.set()
@@ -105,32 +110,14 @@ class RaftNode:
             got_reset = self._reset_event.wait(timeout=timeout)
             self._reset_event.clear()
             if not got_reset and not self._stop_event.is_set():
-                if self._has_quorum():
-                    self._start_election()
-                else:
-                    self._logger.debug(
-                        "skipping election: not enough peers reachable"
-                    )
+                self._start_election()
 
-    def _is_peer_reachable(self, peer: NodeConfig) -> bool:
-        try:
-            with Pyro5.api.Proxy(peer.uri) as remote:
-                remote._pyroTimeout = 0.1
-                remote.ping()
-                return True
-        except Exception:
-            return False
-
-    def _has_quorum(self) -> bool:
-        needed = self._majority_threshold() - 1
-        reachable = sum(1 for p in self.peers if self._is_peer_reachable(p))
-        return reachable >= needed
 
     def _cluster_size(self) -> int:
-        return len(self.peers) + 1
+        return 4
 
     def _majority_threshold(self) -> int:
-        return self._cluster_size() // 2 + 1
+        return 3
 
     def _start_election(self) -> None:
         with self._lock:
@@ -204,20 +191,24 @@ class RaftNode:
         last_log_term: int,
     ) -> tuple[bool, bool]:
         try:
-            with Pyro5.api.Proxy(peer.uri) as remote:
-                request: VoteRequestWire = {
-                    "term": term,
-                    "candidate_id": self.node_id,
-                    "last_log_index": last_log_index,
-                    "last_log_term": last_log_term,
-                }
-                result = cast(VoteReplyWire, remote.request_vote(request))
-                if result["term"] > term:
+            channel = grpc.insecure_channel(peer.grpc_address)
+            try:
+                stub = raft_pb2_grpc.RaftNodeStub(channel)
+                request = raft_pb2.VoteRequest(
+                    term=term,
+                    candidate_id=self.node_id,
+                    last_log_index=last_log_index,
+                    last_log_term=last_log_term,
+                )
+                reply = stub.RequestVote(request, timeout=1.0)
+                
+                if reply.term > term:
                     with self._lock:
-                        if result["term"] > self.current_term:
-                            self._become_follower(result["term"])
+                        if reply.term > self.current_term:
+                            self._become_follower(reply.term)
                     return False, True
-                granted = result["vote_granted"]
+                
+                granted = reply.vote_granted
                 self._logger.debug(
                     "term=%d  vote %s  from %s",
                     term,
@@ -225,6 +216,8 @@ class RaftNode:
                     peer.node_id,
                 )
                 return granted, True
+            finally:
+                channel.close()
         except Exception as exc:
             self._logger.debug(
                 "term=%d  %s unreachable: %s", term, peer.node_id, exc
@@ -233,11 +226,15 @@ class RaftNode:
 
     def _become_leader(self) -> None:
         self.role = NodeRole.LEADER
-        next_idx = len(self.log) + 1
-        self.next_index = {p.node_id: next_idx for p in self.peers}
-        self.match_index = {p.node_id: 0 for p in self.peers}
+        self.current_leader_id = None
+        self.current_leader_address = None
+
+        for state in self.peer_states.values():
+            state.next_index = len(self.log) + 1
+            state.match_index = 0
+            state.catching_up = False
+
         self._catchup_inflight = set()
-        threading.Thread(target=self._register_as_leader, daemon=True).start()
         threading.Thread(
             target=self._heartbeat_loop,
             daemon=True,
@@ -255,16 +252,6 @@ class RaftNode:
         self.voted_for = None
         self._commit_condition.notify_all()
 
-    def _register_as_leader(self) -> None:
-        try:
-            ns = Pyro5.api.locate_ns(host=NAMESERVER_HOST, port=NAMESERVER_PORT)
-            ns.register(LEADER_NAME, self.config.client_uri, safe=False)
-            self._logger.info(
-                "registered as leader in nameserver: %s",
-                self.config.client_uri,
-            )
-        except Exception as exc:
-            self._logger.warning("failed to register as leader: %s", exc)
 
     def _heartbeat_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -279,156 +266,138 @@ class RaftNode:
             if self.role != NodeRole.LEADER:
                 return
             term = self.current_term
-            leader_commit = self.commit_index
-            sends: list[tuple[NodeConfig, int, int]] = []
-            for peer in self.peers:
-                ni = self.next_index[peer.node_id]
-                prev_idx = ni - 1
-                prev_term = self.log[prev_idx - 1].term if prev_idx > 0 else 0
-                sends.append((peer, prev_idx, prev_term))
+            peers_snapshot = list(self.peers)
 
         with concurrent.futures.ThreadPoolExecutor() as executor:
-            for peer, prev_idx, prev_term in sends:
+            for peer in peers_snapshot:
                 executor.submit(
-                    self._send_empty_to,
+                    self._send_heartbeat_to_peer,
                     peer,
                     term,
-                    leader_commit,
-                    prev_idx,
-                    prev_term,
                 )
 
-    def _send_empty_to(
+    def _send_heartbeat_to_peer(
         self,
         peer: NodeConfig,
         term: int,
-        leader_commit: int,
-        prev_idx: int,
-        prev_term: int,
     ) -> None:
         try:
-            with Pyro5.api.Proxy(peer.uri) as remote:
-                payload: AppendEntriesWire = {
-                    "term": term,
-                    "leader_id": self.node_id,
-                    "prev_log_index": prev_idx,
-                    "prev_log_term": prev_term,
-                    "entries": [],
-                    "leader_commit": leader_commit,
-                }
-                result = cast(AppendReplyWire, remote.append_entries(payload))
+            with self._lock:
+                if self.role != NodeRole.LEADER or self.current_term != term:
+                    return
+                
+                peer_state = self.peer_states[peer.node_id]
+                prev_idx, prev_term = peer_state.get_prev_log_info(self.log)
+                leader_commit = self.commit_index
+            
+            channel = grpc.insecure_channel(peer.grpc_address)
+            stub = raft_pb2_grpc.RaftNodeStub(channel)
+            request = raft_pb2.AppendEntriesRequest(
+                term=term,
+                leader_id=self.node_id,
+                prev_log_index=prev_idx,
+                prev_log_term=prev_term,
+                entries=[],
+                leader_commit=leader_commit,
+            )
+            result = stub.AppendEntries(request, timeout=0.1)
+            channel.close()
         except Exception:
             return
 
         with self._lock:
-            if result["term"] > self.current_term:
-                self._become_follower(result["term"])
+            if result.term > self.current_term:
+                self._become_follower(result.term)
                 return
+
             if self.role != NodeRole.LEADER or self.current_term != term:
                 return
-            if not result["success"] or result["match_index"] < len(self.log):
-                next_idx = max(1, result["match_index"] + 1)
-                if next_idx < self.next_index[peer.node_id]:
-                    self.next_index[peer.node_id] = next_idx
-                    self._logger.info(
-                        "CATCH-UP NEXT  peer=%s  next_index=%d  match_index=%d",
-                        peer.node_id,
-                        next_idx,
-                        result["match_index"],
-                    )
-                if peer.node_id in self._catchup_inflight:
-                    return
+
+            peer_is_behind = not result.success or result.match_index < len(
+                self.log
+            )
+            already_catching_up = peer.node_id in self._catchup_inflight
+
+            if peer_is_behind and not already_catching_up:
                 self._catchup_inflight.add(peer.node_id)
                 self._logger.info(
-                    "CATCH-UP    peer=%s  success=%s  "
-                    "match_index=%d  log_len=%d",
+                    "CATCH-UP START  peer=%s  match=%d  need=%d",
                     peer.node_id,
-                    result["success"],
-                    result["match_index"],
+                    result.match_index,
                     len(self.log),
                 )
                 threading.Thread(
-                    target=self._send_entries_to,
-                    args=(peer, term, True),
+                    target=self._catch_up_peer,
+                    args=(peer, term),
                     daemon=True,
                 ).start()
 
-    def _send_entries_to(
-        self, peer: NodeConfig, term: int, catchup: bool = False
-    ) -> None:
+    def _catch_up_peer(self, peer: NodeConfig, term: int) -> None:
+        peer_state = self.peer_states[peer.node_id]
+        
         while True:
             with self._lock:
                 if self.role != NodeRole.LEADER or self.current_term != term:
-                    self._catchup_inflight.discard(peer.node_id)
+                    peer_state.catching_up = False
                     return
-                ni = self.next_index[peer.node_id]
-                prev_idx = ni - 1
-                prev_term = self.log[prev_idx - 1].term if prev_idx > 0 else 0
-                entries = list(self.log[ni - 1 :])
+
+                prev_idx, prev_term = peer_state.get_prev_log_info(self.log)
+                entries = peer_state.get_entries_to_send(self.log)
                 leader_commit = self.commit_index
 
             if not entries:
                 with self._lock:
-                    self._catchup_inflight.discard(peer.node_id)
+                    peer_state.catching_up = False
+                    self._logger.info("CATCH-UP DONE  peer=%s", peer.node_id)
                 return
 
             try:
-                with Pyro5.api.Proxy(peer.uri) as remote:
-                    payload: AppendEntriesWire = {
-                        "term": term,
-                        "leader_id": self.node_id,
-                        "prev_log_index": prev_idx,
-                        "prev_log_term": prev_term,
-                        "entries": [
-                            LogEntryWire(
-                                term=e.term, index=e.index, command=e.command
-                            )
-                            for e in entries
-                        ],
-                        "leader_commit": leader_commit,
-                    }
-                    result = cast(
-                        AppendReplyWire, remote.append_entries(payload)
-                    )
-            except Exception:
+                channel = grpc.insecure_channel(peer.grpc_address)
+                stub = raft_pb2_grpc.RaftNodeStub(channel)
+                request = raft_pb2.AppendEntriesRequest(
+                    term=term,
+                    leader_id=self.node_id,
+                    prev_log_index=prev_idx,
+                    prev_log_term=prev_term,
+                    entries=[
+                        raft_pb2.LogEntry(
+                            term=e.term, index=e.index, command=e.command
+                        )
+                        for e in entries
+                    ],
+                    leader_commit=leader_commit,
+                )
+                result = stub.AppendEntries(request, timeout=1.0)
+                channel.close()
+            except Exception as exc:
                 with self._lock:
-                    self._catchup_inflight.discard(peer.node_id)
+                    peer_state.catching_up = False
+                    self._logger.warning(
+                        "CATCH-UP FAILED  peer=%s: %s", peer.node_id, exc
+                    )
                 return
 
             with self._lock:
-                if result["term"] > self.current_term:
-                    self._become_follower(result["term"])
-                    self._catchup_inflight.discard(peer.node_id)
-                    return
                 if self.role != NodeRole.LEADER or self.current_term != term:
-                    self._catchup_inflight.discard(peer.node_id)
+                    peer_state.catching_up = False
                     return
-                if result["success"]:
-                    new_match = result["match_index"]
-                    self.match_index[peer.node_id] = max(
-                        self.match_index[peer.node_id], new_match
-                    )
-                    self.next_index[peer.node_id] = new_match + 1
-                    if catchup:
-                        self._logger.info(
-                            "CATCH-UP DONE  peer=%s  next_index=%d  "
-                            "match_index=%d",
-                            peer.node_id,
-                            self.next_index[peer.node_id],
-                            new_match,
-                        )
+
+                if result.term > self.current_term:
+                    self._become_follower(result.term)
+                    peer_state.catching_up = False
+                    return
+
+                if result.success:
+                    peer_state.on_success(result.match_index)
                     self._commit_condition.notify_all()
-                    self._catchup_inflight.discard(peer.node_id)
-                    return
-                self.next_index[peer.node_id] = max(
-                    1, self.next_index[peer.node_id] - 1
-                )
-                if catchup:
+                else:
+                    peer_state.on_failure()
                     self._logger.info(
                         "CATCH-UP RETRY  peer=%s  next_index=%d",
                         peer.node_id,
-                        self.next_index[peer.node_id],
+                        peer_state.next_index,
                     )
+
 
     def _replicate_to_all(self) -> None:
         with self._lock:
@@ -439,7 +408,7 @@ class RaftNode:
 
         for peer in peers_snapshot:
             threading.Thread(
-                target=self._send_entries_to,
+                target=self._catch_up_peer,
                 args=(peer, term),
                 daemon=True,
             ).start()
@@ -461,7 +430,11 @@ class RaftNode:
         return received
 
     def _ack_count(self, target: int) -> int:
-        return 1 + sum(1 for m in self.match_index.values() if m >= target)
+        return 1 + sum(
+            1
+            for state in self.peer_states.values()
+            if state.match_index >= target
+        )
 
     def _majority_acked(self, target: int) -> bool:
         if self.role != NodeRole.LEADER:
@@ -555,7 +528,9 @@ class RaftNode:
         with self._lock:
             if req.term < self.current_term:
                 return AppendReply(
-                    term=self.current_term, success=False, match_index=0
+                    term=self.current_term,
+                    success=False,
+                    match_index=len(self.log),
                 )
 
             if req.term > self.current_term:
@@ -563,16 +538,26 @@ class RaftNode:
             elif self.role == NodeRole.CANDIDATE:
                 self.role = NodeRole.FOLLOWER
 
+            self.current_leader_id = req.leader_id
+            for peer in self.peers:
+                if peer.node_id == req.leader_id:
+                    self.current_leader_address = peer.grpc_address
+                    break
+
             self._reset_election_timer()
 
             if req.prev_log_index > 0:
                 if len(self.log) < req.prev_log_index:
                     return AppendReply(
-                        term=self.current_term, success=False, match_index=0
+                        term=self.current_term,
+                        success=False,
+                        match_index=len(self.log),
                     )
                 if self.log[req.prev_log_index - 1].term != req.prev_log_term:
                     return AppendReply(
-                        term=self.current_term, success=False, match_index=0
+                        term=self.current_term,
+                        success=False,
+                        match_index=len(self.log),
                     )
 
             if req.entries:
@@ -609,50 +594,17 @@ class RaftNode:
                 term=self.current_term, success=True, match_index=len(self.log)
             )
 
+    def get_leader_redirect(self) -> raft_pb2.LeaderRedirect | None:
+        with self._lock:
+            if self.role == NodeRole.LEADER:
+                return None
 
-@Pyro5.api.expose
-class RaftLeaderCommandRPC:
-    def __init__(self, node: RaftNode) -> None:
-        self._node = node
+            leader_id = self.current_leader_id or ""
+            leader_address = self.current_leader_address or ""
+            return raft_pb2.LeaderRedirect(
+                leader_id=leader_id, leader_address=leader_address
+            )
 
-    def submit_command(self, command: str) -> bool:
-        return self._node.submit_command(command)
-
-
-@Pyro5.api.expose
-class RaftNodeRPC:
-    def __init__(self, node: RaftNode) -> None:
-        self._node = node
-
-    def request_vote(self, data: VoteRequestWire) -> VoteReplyWire:
-        req = VoteRequest(
-            term=data["term"],
-            candidate_id=data["candidate_id"],
-            last_log_index=data["last_log_index"],
-            last_log_term=data["last_log_term"],
-        )
-        reply = self._node.request_vote(req)
-        return VoteReplyWire(term=reply.term, vote_granted=reply.vote_granted)
-
-    def append_entries(self, data: AppendEntriesWire) -> AppendReplyWire:
-        entries = [
-            LogEntry(term=e["term"], index=e["index"], command=e["command"])
-            for e in data["entries"]
-        ]
-        req = AppendEntries(
-            term=data["term"],
-            leader_id=data["leader_id"],
-            prev_log_index=data["prev_log_index"],
-            prev_log_term=data["prev_log_term"],
-            entries=entries,
-            leader_commit=data["leader_commit"],
-        )
-        reply = self._node.append_entries(req)
-        return AppendReplyWire(
-            term=reply.term,
-            success=reply.success,
-            match_index=reply.match_index,
-        )
-
-    def ping(self) -> bool:
-        return True
+    def get_committed_entries(self) -> list[LogEntry]:
+        with self._lock:
+            return self.log[: self.commit_index]

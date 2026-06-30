@@ -8,18 +8,9 @@ class NodeConfig:
     port: int
 
     @property
-    def uri(self) -> str:
-        """URI used by other Raft nodes (request_vote, append_entries)."""
-        return f"PYRO:{self.node_id}@{self.host}:{self.port}"
-
-    @property
-    def client_object_id(self) -> str:
-        return f"{self.node_id}-client"
-
-    @property
-    def client_uri(self) -> str:
-        """URI exposed to clients (submit_command only)."""
-        return f"PYRO:{self.client_object_id}@{self.host}:{self.port}"
+    def grpc_address(self) -> str:
+        """gRPC address for this node."""
+        return f"{self.host}:{self.port}"
 
 
 NODES: list[NodeConfig] = [
@@ -28,8 +19,3 @@ NODES: list[NodeConfig] = [
     NodeConfig(node_id="node3", host="localhost", port=9003),
     NodeConfig(node_id="node4", host="localhost", port=9004),
 ]
-
-NAMESERVER_HOST = "localhost"
-NAMESERVER_PORT = 9090
-
-LEADER_NAME = "raft-leader"

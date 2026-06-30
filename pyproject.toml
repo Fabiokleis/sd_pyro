@@ -1,11 +1,13 @@
 [project]
 name = "sd-pyro"
 version = "0.1.0"
-description = "Raft implementation using Pyro5"
+description = "Raft implementation using gRPC"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "pyro5>=5.16",
+    "grpcio>=1.60.0",
+    "grpcio-tools>=1.60.0",
+    "protobuf>=4.25.0",
     "rich>=15.0.0",
 ]
 
@@ -14,6 +16,8 @@ dev = [
     "mypy>=1.20.2",
     "pytest>=9.0.3",
     "ruff>=0.15.12",
+    "types-grpcio>=1.0.0.20260614",
+    "types-protobuf>=7.34.1.20260518",
 ]
 
 [tool.ruff]
@@ -27,10 +31,12 @@ select = ["E", "F", "I", "UP"]
 strict = true
 warn_return_any = true
 warn_unused_configs = true
+exclude = ["raft/raft_pb2\\.py$", "raft/raft_pb2_grpc\\.py$"]
 
 [[tool.mypy.overrides]]
-module = ["Pyro5.*"]
-ignore_missing_imports = true
+module = ["raft.raft_pb2", "raft.raft_pb2_grpc"]
+follow_imports = "skip"
+ignore_errors = true
 
 [tool.pytest.ini_options]
 addopts = "-v --tb=short"

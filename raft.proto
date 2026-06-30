@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package raft;
+
+import "google/protobuf/empty.proto";
+
+// ============================================================================
+// RAFT Protocol Messages (Inter-Node Communication)
+// ============================================================================
+
+message LogEntry {
+  int32 term = 1;
+  int32 index = 2;
+  string command = 3;
+}
+
+message VoteRequest {
+  int32 term = 1;
+  string candidate_id = 2;
+  int32 last_log_index = 3;
+  int32 last_log_term = 4;
+}
+
+message VoteReply {
+  int32 term = 1;
+  bool vote_granted = 2;
+}
+
+message AppendEntriesRequest {
+  int32 term = 1;
+  string leader_id = 2;
+  int32 prev_log_index = 3;
+  int32 prev_log_term = 4;
+  repeated LogEntry entries = 5;
+  int32 leader_commit = 6;
+}
+
+message AppendEntriesReply {
+  int32 term = 1;
+  bool success = 2;
+  int32 match_index = 3;
+}
+
+// ============================================================================
+// Client Service Messages (Client-to-Node Communication)
+// ============================================================================
+
+message PublishDataRequest {
+  string key = 1;
+  string value = 2;
+}
+
+message PublishDataResponse {
+  bool success = 1;
+  string message = 2;
+  LeaderRedirect redirect = 3;
+}
+
+message GetDataResponse {
+  repeated LogEntry entries = 1;
+  int32 commit_index = 2;
+  LeaderRedirect redirect = 3;
+}
+
+message LeaderRedirect {
+  string leader_id = 1;
+  string leader_address = 2;
+}
+
+// ============================================================================
+// Service Definitions
+// ============================================================================
+
+service RaftNode {
+  rpc RequestVote(VoteRequest) returns (VoteReply);
+  rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesReply);
+}
+
+service RaftClient {
+  rpc PublishData(PublishDataRequest) returns (PublishDataResponse);
+  rpc GetData(google.protobuf.Empty) returns (GetDataResponse);
+}
